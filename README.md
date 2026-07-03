@@ -1,148 +1,113 @@
-# Stock Validation Console
+# Stock Validation — ALL Sources
 
-A small full-stack app for reconciling Graas "Expected Stock" reports against
-live marketplace inventory across Lazada, Shopee, Shopify, and TikTok, plus
-an optional warehouse (MP + DTC) cross-check — all from separate, clearly
-labeled upload fields instead of one generic "drop your files" box.
+A single modular Python project that auto-detects uploaded files by filename and validates
+stock across **Lazada, Shopee, TikTok, Zalora, Warehouse SOH, ALL Report, and Product Master**,
+producing one colour-coded Excel workbook. Works with any subset of sources — upload just
+what you have.
+
+Runs as a Streamlit app (`app.py`) or a CLI (`cli.py`) — both share the same pipeline code,
+so there's exactly one place the validation logic lives.
+
+## Project structure
 
 ```
-stock-validation-app/
-├── streamlit_app.py    Streamlit UI — deploy this straight from GitHub, no server to host
-├── validation.py        Shared reconciliation logic, used by both the Streamlit app and the API
-├── requirements.txt      Root-level deps, used by Streamlit Cloud
-├── backend/              FastAPI service (alternative to Streamlit — if you want a plain HTML frontend)
-│   ├── app.py
-│   ├── validation.py     (copy of the root one, kept alongside the API)
-│   └── requirements.txt
-├── frontend/             Static HTML/CSS/JS UI that talks to backend/app.py
-│   ├── index.html
-│   ├── style.css
-│   └── script.js
-└── README.md
+stock_validation_project/
+├── app.py                     # Streamlit UI (thin — just wiring)
+├── cli.py                     # command-line entry point for batch/scheduled runs
+├── requirements.txt
+├── stock_validation/
+│   ├── config.py               # colours, marketplace labels, filename detection patterns
+│   ├── detect.py                # classifies each uploaded file by filename
+│   ├── readers.py                # one reader per source: parses raw bytes -> DataFrame/lookup
+│   ├── validate.py               # remark logic, KPIs, product-master cross-checks
+│   ├── report.py                 # builds the styled Excel workbook
+│   └── pipeline.py               # orchestrates detect -> read -> validate -> report
+└── tests/
+    └── test_pipeline.py          # smoke test using the actual sample files
 ```
 
-There are two ways to run this — pick whichever fits:
-- **Streamlit** (`streamlit_app.py`): single file, one process, deploys directly
-  from a GitHub repo on Streamlit Community Cloud. No separate frontend/backend.
-- **FastAPI + static HTML** (`backend/` + `frontend/`): a real API plus a
-  hand-built UI, useful if you want to embed the upload flow in a bigger site
-  or call the API from something other than a browser.
+Adding a new marketplace means: one filename pattern in `config.py`, one reader function in
+`readers.py`, one branch in `pipeline.run_pipeline()`. The remark logic, styling, and workbook
+structure are shared automatically.
 
-Both use the exact same `validation.py` logic underneath.
+## What it detects
 
-## What it does
+| Source | Filename should contain |
+|---|---|
+| Lazada StockValidation | `stockValidation-lazada` (or `lazada`), `.csv` |
+| Lazada Stock & Price | `pricestock` |
+| Shopee StockValidation | `stockValidation-shopee` (or `shopee`), `.csv` |
+| Shopee Mass Update | `mass_update_sales_info` (`.xlsx` or `.zip`) |
+| TikTok StockValidation | `stockValidation-tiktok` (or `tiktok`), `.csv` |
+| TikTok Batch Edit | `Tiktoksellercenter_batchedit` or `batchedit` |
+| Zalora StockValidation | `stockValidation-zalora` (or `zalora`), `.csv` |
+| Zalora Stock (required) | `SellerStockTemplate` |
+| Zalora Status (optional) | `SellerStatusTemplate` |
+| Warehouse SOH (optional) | `SOHbySKU` |
+| ALL Report (optional) | starts with `ALL`, `.csv` |
+| Product Master (optional) | contains `ProductMaster`, `product_master`, `master_sku`, or `sku_master` |
 
-For each marketplace you upload a **StockValidation CSV** (Expected Stock)
-and, optionally, that marketplace's **live stock export**:
+## Remark logic (same for every marketplace)
 
-| Marketplace | StockValidation | Live stock file |
-|---|---|---|
-| Lazada | `Graas_Report-_stockValidation-lazada-*.csv` | `pricestock*.xlsx` |
-| Shopee | `Graas_Report-_stockValidation-shopee-*.csv` | `mass_update_sales_info*.xlsx` |
-| Shopify | `Graas_Report-_stockValidation-shopify-*.csv` | `inventory_export*.csv` |
-| TikTok | `Graas_Report-_stockValidation-tiktok-*.csv` | `Tiktoksellercenter_batchedit*.xlsx` |
+1. SKU not found in the marketplace's own stock file → `NOT IN <MARKETPLACE>`
+2. Expected stock = 0, marketplace stock > 0 → `UPDATE 0`
+3. Expected stock > 0, marketplace stock = 0 → `UPDATE STOCK`
+4. Expected ≠ marketplace stock → `Stock Mismatch`
+5. Otherwise → `TRUE`
 
-If a marketplace's StockValidation file is present but its live file isn't,
-that marketplace still appears in the report with a "no live file uploaded"
-note instead of being skipped.
+## Product Master cross-check
 
-Optionally, upload the **MP** and **DTC Inventory Report** `.xlsx` files
-(pivot-style warehouse exports keyed by Product ID / JDE code) for a combined
-warehouse-stock overview tab.
+The Product Master reader is **best-effort**: it looks for any column containing `sku` and,
+optionally, `status`/`active`/`lifecycle`. If found, it adds:
+- an `In Product Master` boolean column on every marketplace's StockVal sheet
+- a `Not In Product Master` KPI on the Summary sheet
+- a `Product_Master_Coverage` sheet showing, per master SKU, which marketplaces actually
+  carry it
 
-The backend returns a JSON summary (rendered as cards in the UI) plus a
-downloadable, color-coded `.xlsx` workbook with a Summary dashboard,
-per-marketplace StockVal + Mismatches tabs, and a Warehouse tab.
+**This part hasn't been tested against a real Product Master export yet** — column-name
+guessing is inherently fuzzy. If your file has a non-obvious layout, tell me its actual
+columns and I'll hard-code the mapping instead of guessing.
 
-## Running it locally
+## ALL Report — handled carefully
 
-### Streamlit (recommended if you just want the UI running fast)
+Some "ALL-DD-Mon-YYYY.csv" exports are genuine warehouse stock snapshots; others are
+order-transaction logs that merely share the filename convention (we ran into exactly this
+in an earlier session). `readers.read_all_report()` checks for order-like columns
+(`order_id`, `tracking_number`, etc.) and skips the SOH-vs-ALL comparison with a note if it
+looks transactional, rather than silently comparing the wrong thing.
+
+## Run locally
 
 ```bash
-python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
-streamlit run streamlit_app.py
+streamlit run app.py
 ```
 
-Opens at `http://localhost:8501`. Upload fields are grouped the same way as
-the HTML version, one lane per marketplace plus an optional warehouse lane.
-
-### FastAPI + static HTML (alternative)
-
-#### Backend
-
+Or via CLI:
 ```bash
-cd backend
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-uvicorn app:app --reload --port 8000
+python cli.py path/to/*.csv path/to/*.xlsx --out result.xlsx
 ```
 
-The API is now at `http://localhost:8000`. Health check: `GET /api/health`.
-
-#### Frontend
-
-The frontend is plain static files — no build step needed. Serve it with
-anything, e.g.:
-
-```bash
-cd frontend
-python3 -m http.server 5500
-```
-
-Open `http://localhost:5500`. By default it talks to the backend at
-`http://localhost:8000`. To point it at a different backend URL (e.g. once
-deployed), set it before `script.js` loads:
-
-```html
-<script>window.STOCK_VALIDATION_API_BASE = "https://your-api.example.com";</script>
-<script src="script.js"></script>
-```
-
-## Pushing this to GitHub
-
-This folder isn't connected to a remote yet. From inside `stock-validation-app/`:
+## Deploy on GitHub + Streamlit Community Cloud
 
 ```bash
 git init
 git add .
-git commit -m "Stock validation console: FastAPI backend + upload UI"
+git commit -m "Stock validation — all sources"
 git branch -M main
 git remote add origin https://github.com/<your-username>/<your-repo>.git
 git push -u origin main
 ```
 
-(Replace the remote URL with a repo you've created on GitHub — Claude
-doesn't have your GitHub credentials, so this last step has to run on your
-machine.)
+Then on [share.streamlit.io](https://share.streamlit.io): **New app** → select the repo/branch →
+main file path `app.py` → **Deploy**.
 
-## Deploying
+## Tests
 
-### Streamlit Community Cloud (fastest path)
+```bash
+python -m pytest tests/
+```
 
-1. Push this repo to GitHub (see above).
-2. Go to [share.streamlit.io](https://share.streamlit.io), sign in, click
-   **New app**.
-3. Pick your repo/branch, set **Main file path** to `streamlit_app.py`, and
-   deploy. Streamlit Cloud installs from the root `requirements.txt`
-   automatically — nothing else to configure.
-
-### FastAPI + static HTML
-
-- **Backend**: any host that runs a Python ASGI app (Render, Fly.io, Railway,
-  a plain VM with `uvicorn`/`gunicorn`). Generated reports are written to
-  `backend/generated_reports/` — wipe or rotate that directory periodically
-  in production, since it isn't done automatically.
-- **Frontend**: any static host (GitHub Pages, Netlify, Vercel, S3). Just make
-  sure `STOCK_VALIDATION_API_BASE` points at wherever the backend ends up.
-
-## Notes / known limits
-
-- The Shopee mass-update `.xlsx` sometimes ships with an invalid `activePane`
-  value that openpyxl rejects outright — the backend patches this in memory
-  before reading it, so you don't need to touch the file.
-- "Expected Stock" comparisons follow: `UPDATE 0` (marketplace has stock but
-  expected is 0), `UPDATE STOCK` (expected stock but marketplace shows 0),
-  `Stock Mismatch` (both non-zero but different), `TRUE` (match).
-- An `ALL-*.csv` order-transaction export is a separate, order-level report,
-  not a stock file — it isn't part of this reconciliation.
+`tests/test_pipeline.py` is a smoke test that runs the pipeline against real sample files and
+checks the KPI numbers match known-good values — useful as a regression check whenever the
+parsing logic changes.
