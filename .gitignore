@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Generated reports
+backend/generated_reports/
+
+# OS
+.DS_Store
+
+# Editors
+.vscode/
+.idea/
